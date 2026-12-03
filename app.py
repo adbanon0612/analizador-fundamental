@@ -98,21 +98,23 @@ st.markdown("### 📊 Analizador Fundamental — Bolsa AR & CEDEARs")
 st.caption("Elegí una empresa argentina (BYMA) o un CEDEAR de EE.UU. para ver sus números, compararla con los líderes del sector, leer noticias en español y descargar el reporte PDF.")
 
 if "ticker_activo" not in st.session_state:
-    st.session_state["ticker_activo"] = "GOOGL"
+    st.session_state["ticker_activo"] = ""
 
-col_inp, col_btn = st.columns([3, 1.3])
-with col_inp:
-    ticker_txt = st.text_input(
-        "Ticker (ej. YPFD, GGAL, PAMP, TXAR, GOOGL, AMZN, KO, MELI)",
-        value=st.session_state["ticker_activo"],
-        label_visibility="collapsed",
-        placeholder="Escribí un ticker: YPFD, GGAL, GOOGL, KO, MELI...",
-    )
-with col_btn:
-    btn_analizar = st.button("🔍 Analizar", use_container_width=True, type="primary")
+with st.form("form_buscar_ticker", clear_on_submit=False):
+    col_inp, col_btn = st.columns([3, 1.3])
+    with col_inp:
+        ticker_txt = st.text_input(
+            "Ticker",
+            value=st.session_state["ticker_activo"],
+            label_visibility="collapsed",
+            placeholder="Escribí un ticker: YPFD, GGAL, PAMP, TXAR, GOOGL, KO...",
+        )
+    with col_btn:
+        btn_analizar = st.form_submit_button("🔍 Analizar", use_container_width=True, type="primary")
 
 if btn_analizar and ticker_txt.strip():
     st.session_state["ticker_activo"] = ticker_txt.strip().upper()
+    st.rerun()
 
 # Atajos táctiles de 1 toque (muy cómodos en celular)
 st.caption("🇦🇷 **Acciones Argentinas (BYMA):**")
@@ -142,7 +144,29 @@ with st.expander("⚙️ Personalizar empresas comparables (opcional)"):
         st.warning("Ingresá al menos 2 tickers para personalizar; mientras tanto se usan los líderes automáticos.")
         peers_tuple = None
 
-ticker_sel = st.session_state["ticker_activo"]
+ticker_sel = st.session_state["ticker_activo"].strip().upper()
+
+# Pantalla inicial limpia cuando todavía no se eligió ninguna empresa
+if not ticker_sel:
+    st.markdown(
+        """
+        <div class="hero-box" style="text-align:center;">
+            <div class="hero-tag">BIENVENIDO • BOLSA ARGENTINA &amp; CEDEARs</div>
+            <div class="hero-title" style="font-size:19px;margin-top:6px;">Elegí una empresa arriba para comenzar</div>
+            <div class="hero-sub" style="margin-top:6px;">
+                Tocá cualquiera de los botones rápidos (como <strong>YPFD</strong>, <strong>GGAL</strong>, <strong>GOOGL</strong> o <strong>KO</strong>)
+                o escribí el ticker que quieras analizar en el buscador.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    with st.expander("🎓 ¿Es tu primera vez? Tocá aquí para ver la Guía Pedagógica de Indicadores"):
+        for titulo_g, _, desc_g, tip_g in mf.GUIA_PEDAGOGICA:
+            st.markdown(f"**📘 {titulo_g}**")
+            st.write(desc_g)
+            st.markdown(f"<div class='learn-tip'><strong>{tip_g}</strong></div><br>", unsafe_allow_html=True)
+    st.stop()
 
 # --- EJECUCIÓN DEL MOTOR ---
 with st.spinner(f"Analizando fundamentales, pares líderes y noticias en español de {ticker_sel}..."):
@@ -150,6 +174,9 @@ with st.spinner(f"Analizando fundamentales, pares líderes y noticias en españo
 
 if not paquete:
     st.error(f"No se encontraron datos para **{ticker_sel}**. Probá con un ticker válido de BYMA (ej. `YPFD`, `GGAL`, `TXAR`) o de EE.UU. (ej. `GOOGL`, `KO`, `AAPL`).")
+    if st.button("🔄 Limpiar caché y reintentar"):
+        st.cache_data.clear()
+        st.rerun()
     st.stop()
 
 target = paquete["target"]

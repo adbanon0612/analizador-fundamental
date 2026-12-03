@@ -26,11 +26,24 @@ except Exception:
     pass
 
 
+_SESION_YF_SINGLETON = None
+_USAR_SESION_SSL_BYPASS = False
+
+
 def _obtener_sesion_yf():
-    """Genera una sesión HTTP compatible con yfinance (funciona en Windows y Linux Cloud)."""
+    """
+    Devuelve None (sesión nativa de yfinance, óptima en Streamlit Cloud/Linux) o una sesión
+    singleton con verify=False únicamente si se detecta un proxy corporativo SSL local.
+    """
+    global _SESION_YF_SINGLETON
+    if not _USAR_SESION_SSL_BYPASS:
+        return None
+    if _SESION_YF_SINGLETON is not None:
+        return _SESION_YF_SINGLETON
     try:
         import curl_cffi.requests as curl_requests
-        return curl_requests.Session(verify=False, impersonate="chrome")
+        _SESION_YF_SINGLETON = curl_requests.Session(verify=False, impersonate="chrome")
+        return _SESION_YF_SINGLETON
     except Exception:
         pass
     try:
@@ -39,9 +52,141 @@ def _obtener_sesion_yf():
         s.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         })
-        return s
+        _SESION_YF_SINGLETON = s
+        return _SESION_YF_SINGLETON
     except Exception:
         return None
+
+
+def _activar_bypass_ssl_si_corresponde(ex: Exception) -> bool:
+    """Detecta errores de certificado SSL (proxy local Windows) para activar el bypass singleton."""
+    global _USAR_SESION_SSL_BYPASS
+    msg = str(ex).lower()
+    if any(k in msg for k in ("ssl", "certificate", "curl: (60)", "cert")):
+        _USAR_SESION_SSL_BYPASS = True
+        return True
+    return False
+
+
+# =============================================================================
+# MOTOR SECUNDARIO ANTI-BLOQUEO CLOUD: TRADINGVIEW SCANNER API (SIN AUTH)
+# =============================================================================
+
+_TV_COLS = [
+    "name", "description", "close", "market_cap_basic",
+    "price_earnings_ttm", "enterprise_value_ebitda_ttm",
+    "price_sales_current", "price_book_fq",
+    "gross_margin_ttm", "operating_margin_ttm", "net_margin_ttm",
+    "return_on_equity_fq", "return_on_assets_fq",
+    "total_revenue_yoy_growth_ttm", "earnings_per_share_diluted_yoy_growth_ttm",
+    "debt_to_equity_fq", "current_ratio_fq",
+    "free_cash_flow_ttm", "dividends_yield_current",
+    "beta_1_year", "price_52_week_high", "price_52_week_low",
+    "sector", "industry",
+]
+
+
+def obtener_fundamentales_tradingview(yf_tickers: list[str]) -> dict:
+    """
+    Descarga fundamentales en lote vía TradingView Scanner API (sin API key y sin rate-limit
+    en IPs de Streamlit Cloud). Sirve como respaldo automático instantáneo cuando Yahoo Finance
+    limita .info en la nube.
+    """
+    resultado = {}
+    us_syms = []
+    ar_syms = []
+    for t in yf_tickers:
+        tu = t.upper().strip()
+        if tu.endswith(".BA"):
+            ar_syms.append(tu[:-3])
+        else:
+            us_syms.append(tu)
+
+    def _consultar(mercado: str, lista_base: list[str], prefijos: list[str], sufijo_clave: str = ""):
+        if not lista_base:
+            return
+        tickers_tv = [f"{pref}:{sym}" for sym in lista_base for pref in prefijos]
+        try:
+            resp = requests.post(
+                f"https://scanner.tradingview.com/{mercado}/scan",
+                json={"symbols": {"tickers": tickers_tv}, "columns": _TV_COLS},
+                headers={"User-Agent": "Mozilla/5.0"},
+                verify=False,
+                timeout=12,
+            )
+            if resp.status_code != 200:
+                return
+            for row in resp.json().get("data", []):
+                d = dict(zip(_TV_COLS, row.get("d", [])))
+                sym_name = str(d.get("name") or "").upper()
+                clave = f"{sym_name}{sufijo_clave}"
+                if clave and clave not in resultado:
+                    resultado[clave] = d
+        except Exception:
+            pass
+
+    _consultar("america", us_syms, ["NYSE", "NASDAQ", "AMEX"], sufijo_clave="")
+    _consultar("argentina", ar_syms, ["BCBA"], sufijo_clave=".BA")
+    return resultado
+
+
+def _completar_metricas_con_tv(metricas: dict, tv_data: dict | None) -> dict:
+    """Rellena cualquier indicador NaN o faltante de Yahoo Finance con datos reales de TradingView."""
+    if not tv_data:
+        return metricas
+
+    def _tv_f(k, mult=1.0):
+        val = tv_data.get(k)
+        if val is None:
+            return np.nan
+        try:
+            f = float(val)
+            return np.nan if (pd.isna(f) or np.isinf(f)) else f * mult
+        except Exception:
+            return np.nan
+
+    def _fill(campo, val_tv):
+        cur = metricas.get(campo, np.nan)
+        if (cur is None or (isinstance(cur, float) and pd.isna(cur))) and not pd.isna(val_tv):
+            metricas[campo] = val_tv
+
+    _fill("precio", _tv_f("close"))
+    _fill("market_cap_b", _tv_f("market_cap_basic", 1.0 / 1e9))
+    _fill("pe_trailing", _tv_f("price_earnings_ttm"))
+    _fill("ev_ebitda", _tv_f("enterprise_value_ebitda_ttm"))
+    _fill("p_sales", _tv_f("price_sales_current"))
+    _fill("p_book", _tv_f("price_book_fq"))
+    _fill("margen_bruto_pct", _tv_f("gross_margin_ttm"))
+    _fill("margen_op_pct", _tv_f("operating_margin_ttm"))
+    _fill("margen_neto_pct", _tv_f("net_margin_ttm"))
+    _fill("roe_pct", _tv_f("return_on_equity_fq"))
+    _fill("roa_pct", _tv_f("return_on_assets_fq"))
+    _fill("crec_ventas_pct", _tv_f("total_revenue_yoy_growth_ttm"))
+    _fill("crec_eps_pct", _tv_f("earnings_per_share_diluted_yoy_growth_ttm"))
+    _fill("deuda_patrimonio", _tv_f("debt_to_equity_fq", 100.0))
+    _fill("current_ratio", _tv_f("current_ratio_fq"))
+    _fill("fcf_b", _tv_f("free_cash_flow_ttm", 1.0 / 1e9))
+    _fill("div_yield_pct", _tv_f("dividends_yield_current"))
+    _fill("beta", _tv_f("beta_1_year"))
+    _fill("high_52w", _tv_f("price_52_week_high"))
+    _fill("low_52w", _tv_f("price_52_week_low"))
+
+    # Recalcular derivados si se completaron
+    if pd.isna(metricas.get("dist_52w_pct")) and not pd.isna(metricas.get("precio")) and not pd.isna(metricas.get("high_52w")) and metricas["high_52w"] > 0:
+        metricas["dist_52w_pct"] = ((metricas["precio"] / metricas["high_52w"]) - 1.0) * 100.0
+    if pd.isna(metricas.get("fcf_yield_pct")) and not pd.isna(metricas.get("fcf_b")) and not pd.isna(metricas.get("market_cap_b")) and metricas["market_cap_b"] > 0:
+        metricas["fcf_yield_pct"] = (metricas["fcf_b"] / metricas["market_cap_b"]) * 100.0
+
+    if metricas.get("nombre", "").upper() == metricas.get("yf_ticker", "").upper() and tv_data.get("description"):
+        metricas["nombre"] = str(tv_data["description"])
+    if metricas.get("sector") == "Sin clasificar" and tv_data.get("sector"):
+        sec_tv = str(tv_data["sector"])
+        metricas["sector"] = sec_tv
+        metricas["sector_es"] = SECTORES_ES.get(sec_tv, sec_tv)
+    if metricas.get("industria") == "Sin clasificar" and tv_data.get("industry"):
+        metricas["industria"] = str(tv_data["industry"])
+
+    return metricas
 
 
 # =============================================================================
@@ -414,30 +559,58 @@ def _safe_float(d: dict, key: str, mult: float = 1.0) -> float:
         return np.nan
 
 
+def _crear_ticker_yf(symbol: str):
+    ses = _obtener_sesion_yf()
+    return yf.Ticker(symbol, session=ses) if ses is not None else yf.Ticker(symbol)
+
+
 def descargar_precio_local_ars(ticker_ba: str) -> float:
-    """Obtiene el último precio en ARS en BYMA (.BA) si cotiza localmente."""
+    """Obtiene el último precio en ARS en BYMA (.BA) si cotiza localmente (con respaldo TradingView)."""
     if not ticker_ba:
         return np.nan
     try:
-        ses = _obtener_sesion_yf()
-        h = yf.Ticker(ticker_ba, session=ses).history(period="5d")
+        h = _crear_ticker_yf(ticker_ba).history(period="5d")
         if not h.empty and "Close" in h.columns:
             s = h["Close"].dropna()
             if not s.empty:
                 return float(s.iloc[-1])
+    except Exception as ex:
+        if _activar_bypass_ssl_si_corresponde(ex):
+            try:
+                h = _crear_ticker_yf(ticker_ba).history(period="5d")
+                if not h.empty and "Close" in h.columns:
+                    s = h["Close"].dropna()
+                    if not s.empty:
+                        return float(s.iloc[-1])
+            except Exception:
+                pass
+    # Respaldo rápido vía TradingView BCBA
+    tv_ba = obtener_fundamentales_tradingview([ticker_ba])
+    val = tv_ba.get(ticker_ba.upper(), {}).get("close")
+    try:
+        return float(val) if val is not None else np.nan
     except Exception:
-        pass
-    return np.nan
+        return np.nan
 
 
-def descargar_perfil_y_metricas(yf_ticker: str, local_ba: str | None = None, etiqueta_display: str | None = None) -> dict:
-    """Descarga todos los indicadores fundamentales y perfil corporativo desde Yahoo Finance."""
-    ses = _obtener_sesion_yf()
-    t_obj = yf.Ticker(yf_ticker, session=ses)
+def descargar_perfil_y_metricas(
+    yf_ticker: str,
+    local_ba: str | None = None,
+    etiqueta_display: str | None = None,
+    tv_cache: dict | None = None,
+) -> dict:
+    """Descarga todos los indicadores fundamentales desde Yahoo Finance con respaldo automático TradingView."""
+    t_obj = _crear_ticker_yf(yf_ticker)
+    info = {}
     try:
         info = t_obj.info or {}
-    except Exception:
-        info = {}
+    except Exception as ex:
+        if _activar_bypass_ssl_si_corresponde(ex):
+            try:
+                t_obj = _crear_ticker_yf(yf_ticker)
+                info = t_obj.info or {}
+            except Exception:
+                info = {}
 
     precio = _safe_float(info, "currentPrice")
     if pd.isna(precio):
@@ -489,7 +662,7 @@ def descargar_perfil_y_metricas(yf_ticker: str, local_ba: str | None = None, eti
     industria_en = str(info.get("industry") or "Sin clasificar")
     rec_en = str(info.get("recommendationKey") or "N/A").replace("_", " ").upper()
 
-    return {
+    metricas = {
         "ticker": (etiqueta_display or yf_ticker).upper(),
         "yf_ticker": yf_ticker.upper(),
         "moneda": moneda,
@@ -539,16 +712,30 @@ def descargar_perfil_y_metricas(yf_ticker: str, local_ba: str | None = None, eti
         "beta": _safe_float(info, "beta"),
     }
 
+    # Respaldo instantáneo vía TradingView si Yahoo Finance limitó algún campo en la nube
+    tv_row = (tv_cache or {}).get(yf_ticker.upper())
+    if tv_row is None and (pd.isna(metricas["pe_trailing"]) or pd.isna(metricas["roe_pct"]) or pd.isna(metricas["precio"])):
+        tv_single = obtener_fundamentales_tradingview([yf_ticker])
+        tv_row = tv_single.get(yf_ticker.upper())
+    return _completar_metricas_con_tv(metricas, tv_row)
+
 
 def descargar_estados_historicos(yf_ticker: str) -> pd.DataFrame:
     """Extrae los últimos 4 años fiscales de Income Statement y Cash Flow."""
-    ses = _obtener_sesion_yf()
-    t_obj = yf.Ticker(yf_ticker, session=ses)
+    t_obj = _crear_ticker_yf(yf_ticker)
     try:
         inc = t_obj.income_stmt
         cf = t_obj.cashflow
-    except Exception:
-        return pd.DataFrame()
+    except Exception as ex:
+        if _activar_bypass_ssl_si_corresponde(ex):
+            try:
+                t_obj = _crear_ticker_yf(yf_ticker)
+                inc = t_obj.income_stmt
+                cf = t_obj.cashflow
+            except Exception:
+                return pd.DataFrame()
+        else:
+            return pd.DataFrame()
 
     if inc is None or inc.empty:
         return pd.DataFrame()
@@ -605,23 +792,30 @@ def descargar_estados_historicos(yf_ticker: str) -> pd.DataFrame:
 def descargar_precios_relativos_1y(yf_tickers: list[str], incluir_spy: bool = True) -> pd.DataFrame:
     """Descarga precios diarios 1Y normalizados a Base 100 para comparar tendencia."""
     universo = list(dict.fromkeys(yf_tickers + (["SPY"] if incluir_spy else [])))
-    try:
-        ses = _obtener_sesion_yf()
-        raw = yf.download(tickers=universo, period="1y", progress=False, session=ses)
-        if not raw.empty and "Close" in raw.columns:
-            close_df = raw["Close"].copy()
-            if isinstance(close_df, pd.Series):
-                close_df = close_df.to_frame(name=universo[0])
-            close_df = close_df.sort_index().ffill().dropna(how="all")
-            norm = pd.DataFrame(index=close_df.index)
-            for col in universo:
-                if col in close_df.columns:
-                    s = close_df[col].dropna()
-                    if not s.empty and s.iloc[0] > 0:
-                        norm[col] = (close_df[col] / s.iloc[0]) * 100.0
-            return norm.dropna(how="all")
-    except Exception:
-        pass
+    for intento in range(2):
+        try:
+            ses = _obtener_sesion_yf()
+            kwargs = {"tickers": universo, "period": "1y", "progress": False}
+            if ses is not None:
+                kwargs["session"] = ses
+            raw = yf.download(**kwargs)
+            if not raw.empty and "Close" in raw.columns:
+                close_df = raw["Close"].copy()
+                if isinstance(close_df, pd.Series):
+                    close_df = close_df.to_frame(name=universo[0])
+                close_df = close_df.sort_index().ffill().dropna(how="all")
+                norm = pd.DataFrame(index=close_df.index)
+                for col in universo:
+                    if col in close_df.columns:
+                        s = close_df[col].dropna()
+                        if not s.empty and s.iloc[0] > 0:
+                            norm[col] = (close_df[col] / s.iloc[0]) * 100.0
+                return norm.dropna(how="all")
+            break
+        except Exception as ex:
+            if intento == 0 and _activar_bypass_ssl_si_corresponde(ex):
+                continue
+            break
     return pd.DataFrame()
 
 
@@ -1391,10 +1585,14 @@ def construir_pdf_bytes(paquete: dict) -> bytes:
 def ejecutar_analisis_completo(ticker_input: str, peers_custom: list[str] | None = None) -> dict | None:
     """Pipeline completo que devuelve todos los datos, traducciones y análisis listos para Streamlit y PDF."""
     res = resolver_ticker_ar_us(ticker_input)
+
+    # Pre-descarga en lote vía TradingView (respaldo instantáneo anti-rate-limit en Streamlit Cloud)
+    tv_target = obtener_fundamentales_tradingview([res["yf_ticker"]])
     target = descargar_perfil_y_metricas(
         yf_ticker=res["yf_ticker"],
         local_ba=res["local_ba"],
         etiqueta_display=res["input"],
+        tv_cache=tv_target,
     )
     if pd.isna(target["precio"]) and pd.isna(target["market_cap_b"]):
         return None
@@ -1404,7 +1602,8 @@ def ejecutar_analisis_completo(ticker_input: str, peers_custom: list[str] | None
     else:
         peers_yf = seleccionar_lideres_sector(res, target["sector"], target["industria"], cantidad=3)
 
-    peers = [descargar_perfil_y_metricas(p) for p in peers_yf]
+    tv_peers = obtener_fundamentales_tradingview(peers_yf)
+    peers = [descargar_perfil_y_metricas(p, tv_cache=tv_peers) for p in peers_yf]
     df_fin = descargar_estados_historicos(res["yf_ticker"])
     incluir_spy = target["moneda"] == "USD"
     df_norm = descargar_precios_relativos_1y([res["yf_ticker"]] + peers_yf, incluir_spy=incluir_spy)
